@@ -2,10 +2,10 @@ services:
   s3:
     build: .
     restart: unless-stopped
-    # Только локально: TLS и доступ снаружи — дело reverse proxy.
+    # Local only: TLS and outside access are the job of a reverse proxy.
     ports: ["127.0.0.1:8014:8014"]
     env_file: .env
-    # Для входа по ключу: SFTP_KEY_FILE=/run/secrets/sftp_key в .env
-    # и раскомментировать. Файл должен читаться пользователем с uid 10001.
+    # For key authentication set SFTP_KEY_FILE=/run/secrets/sftp_key in .env
+    # and uncomment. The file must be readable by the user with uid 10001.
     # volumes:
     #   - ./sftp_key:/run/secrets/sftp_key:ro

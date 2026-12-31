@@ -1,5 +1,5 @@
 #!/bin/sh
-# cargo внутри контейнера: на хосте Rust не нужен.
+# cargo inside a container: no Rust needed on the host.
 set -e
 cd "$(dirname "$0")/.."
 docker run --rm -v "$PWD":/src -w /src \

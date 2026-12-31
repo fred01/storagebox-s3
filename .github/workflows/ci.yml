@@ -2,6 +2,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*.*.*"]
   pull_request:
 
 permissions:
@@ -17,6 +18,50 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: scripts/integration-test.sh --locked
       - run: docker build .
+
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      TARGET: aarch64-unknown-linux-musl
+      # For the C code in dependencies (SSH cryptography).
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: scripts/check-static.sh "target/$TARGET/release/storagebox-s3"
+      - run: scripts/binary-test.sh "target/$TARGET/release/storagebox-s3"
+      - run: scripts/integration-test.sh --locked --target "$TARGET"
+      - run: |
+          mkdir dist
+          cp "target/$TARGET/release/storagebox-s3" "dist/storagebox-s3-$TARGET"
+          cd dist && sha256sum "storagebox-s3-$TARGET" > "storagebox-s3-$TARGET.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storagebox-s3-aarch64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [test, arm64]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      # Otherwise --version of the released binary would disagree with the tag.
+      - name: Tag matches the version in Cargo.toml
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+      - uses: actions/download-artifact@v4
+        with:
+          name: storagebox-s3-aarch64
+          path: dist
+      - run: cd dist && sha256sum -c ./*.sha256
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   image:
     needs: test

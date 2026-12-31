@@ -1,0 +1,52 @@
+# systemd unit. Installation is described in the README, section "systemd".
+[Unit]
+Description=S3-compatible service over Hetzner Storage Box
+Wants=network-online.target
+After=network-online.target
+# No restart limit: the storage may stay unreachable for a long time.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/storagebox-s3
+Restart=on-failure
+RestartSec=5
+# In-flight requests get 30 seconds to finish.
+TimeoutStopSec=45
+
+Environment=LISTEN=127.0.0.1:8014
+Environment=S3_ACCESS_KEY=my-access-key
+Environment=SFTP_HOST=storage.example.com
+Environment=SFTP_PORT=23
+Environment=SFTP_USER=example
+Environment=SFTP_HOST_FINGERPRINT=SHA256:replace-me
+Environment=SFTP_ROOT=s3
+
+# systemd reads the secrets and hands the service copies in %d.
+LoadCredential=s3_secret_key:/etc/storagebox-s3/s3_secret_key
+LoadCredential=sftp_key:/etc/storagebox-s3/sftp_key
+Environment=S3_SECRET_KEY_FILE=%d/s3_secret_key
+Environment=SFTP_KEY_FILE=%d/sftp_key
+# For password authentication replace the two sftp_key lines with these:
+#LoadCredential=sftp_password:/etc/storagebox-s3/sftp_password
+#Environment=SFTP_PASSWORD_FILE=%d/sftp_password
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

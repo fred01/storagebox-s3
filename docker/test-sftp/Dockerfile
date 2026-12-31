@@ -1,4 +1,4 @@
-# SFTP-сервер только для тестов.
+# SFTP server for tests only.
 FROM alpine:3.21
 RUN apk add --no-cache openssh-server openssh-sftp-server openssh-keygen \
  && adduser -D test && echo 'test:test-password' | chpasswd \

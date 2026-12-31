@@ -1,103 +1,24 @@
-//! Сервис целиком: официальный AWS SDK → HTTP → настоящий SFTP-сервер.
-//! Запускать через `scripts/integration-test.sh`; без него тесты пропускаются.
+//! The whole service: official AWS SDK → HTTP → real SFTP server.
+//! Run with `scripts/integration-test.sh`; without it the tests are skipped.
 
-use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{
     ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart, Delete, EncodingType, ObjectIdentifier,
 };
-use storagebox_s3::sftp::{Pool, SftpConfig};
-use storagebox_s3::store::Store;
+use common::{client_with, code, get, put, start};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const ACCESS: &str = "test-access";
-const SECRET: &str = "test-secret";
-
-struct Server {
-    endpoint: String,
-    store: Arc<Store>,
-}
-
-fn client_with(endpoint: &str, secret: &str) -> Client {
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new("us-east-1"))
-        .endpoint_url(endpoint)
-        .credentials_provider(Credentials::new(ACCESS, secret, None, None, "test"))
-        .force_path_style(true)
-        .build();
-    Client::from_conf(config)
-}
-
-/// Отдельный корень на SFTP для каждого теста; `None` вне скрипта.
-async fn start() -> Option<(Server, Client)> {
-    let Ok(host) = std::env::var("TEST_SFTP_HOST") else {
-        assert!(std::env::var_os("CI").is_none(), "в CI тесты не должны пропускаться");
-        eprintln!("TEST_SFTP_HOST не задан, тест пропущен");
-        return None;
-    };
-    let var = |name: &str| std::env::var(name).unwrap();
-    let pool = Pool::new(SftpConfig {
-        host,
-        port: var("TEST_SFTP_PORT").parse().unwrap(),
-        user: "test".into(),
-        password: Some(var("TEST_SFTP_PASSWORD")),
-        key_file: None,
-        host_fingerprint: var("TEST_SFTP_FINGERPRINT"),
-        connections: 3,
-    });
-    let store = Arc::new(Store::new(pool, &format!("it-{}", uuid::Uuid::new_v4())));
-    store.init().await.unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let served = store.clone();
-    tokio::spawn(async move {
-        storagebox_s3::server::serve(listener, served, ACCESS, SECRET, std::future::pending())
-            .await
-            .unwrap();
-    });
-    let client = client_with(&endpoint, SECRET);
-    client.create_bucket().bucket("bkt").send().await.unwrap();
-    Some((Server { endpoint, store }, client))
-}
-
-fn code<T: std::fmt::Debug, E: ProvideErrorMetadata + std::fmt::Debug, R: std::fmt::Debug>(
-    result: Result<T, SdkError<E, R>>,
-) -> String {
-    let error = result.expect_err("ожидалась ошибка");
-    match error.as_service_error().and_then(|e| e.code()) {
-        Some(code) => code.to_owned(),
-        None => format!("{error:?}"),
-    }
-}
-
-async fn put(client: &Client, key: &str, data: &[u8]) {
-    client
-        .put_object()
-        .bucket("bkt")
-        .key(key)
-        .body(ByteStream::from(data.to_vec()))
-        .send()
-        .await
-        .unwrap();
-}
-
-async fn get(client: &Client, key: &str) -> Vec<u8> {
-    let out = client.get_object().bucket("bkt").key(key).send().await.unwrap();
-    out.body.collect().await.unwrap().to_vec()
-}
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
 }
 
-/// Все ключи и общие префиксы, страницами по `page`.
+/// All keys and common prefixes, in pages of `page`.
 async fn list(client: &Client, prefix: &str, delimiter: Option<&str>, page: i32) -> (Vec<String>, Vec<String>) {
     let (mut keys, mut prefixes, mut token) = (Vec::new(), Vec::new(), None);
     loop {
@@ -172,7 +93,7 @@ async fn object_round_trip() {
         .await
         .unwrap();
     let etag = out.e_tag().unwrap().to_owned();
-    assert_eq!(etag.len(), 34, "ETag — это MD5 в кавычках");
+    assert_eq!(etag.len(), 34, "ETag is a quoted MD5");
     assert!(get(&client, "builds/app.bin").await == data);
 
     let head = client
@@ -263,7 +184,7 @@ async fn bad_digest_and_preconditions_keep_the_old_object() {
     assert_eq!(code(stale), "PreconditionFailed");
     assert_eq!(get(&client, "k").await, b"original");
 
-    // Отклонённые записи не оставляют временных файлов.
+    // Rejected writes leave no temporary files.
     let conn = server.store.conn().await.unwrap();
     assert!(
         server
@@ -289,7 +210,7 @@ async fn keys_and_listing() {
         "dot/./x",
         "dot/../y",
         "sp ace+plus%25.txt",
-        "ключ/файл",
+        "ünï/çødé",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -301,12 +222,12 @@ async fn keys_and_listing() {
         assert_eq!(get(&client, key).await, key.as_bytes(), "{key}");
     }
 
-    // Порядок и пагинация не зависят от размера страницы.
+    // Order and pagination do not depend on the page size.
     for page in [1, 2, 3, 1000] {
         assert_eq!(list(&client, "", None, page).await.0, expected, "page={page}");
         let (keys, prefixes) = list(&client, "", Some("/"), page).await;
         assert_eq!(keys, ["a", "a-b", "c~d", "sp ace+plus%25.txt"], "page={page}");
-        assert_eq!(prefixes, ["a/", "b/", "dot/", "ключ/"], "page={page}");
+        assert_eq!(prefixes, ["a/", "b/", "dot/", "ünï/"], "page={page}");
     }
     assert_eq!(
         list(&client, "a/", Some("/"), 1).await,
@@ -418,7 +339,7 @@ async fn copy_delete_and_buckets() {
     assert_eq!(
         list(&client, "", Some("/"), 10).await.1,
         ["copy/"],
-        "пустые каталоги не видны"
+        "empty directories are not visible"
     );
 
     let objects = ["copy/two", "never/existed"].map(|k| ObjectIdentifier::builder().key(k).build().unwrap());
@@ -511,7 +432,7 @@ async fn multipart_upload() {
             .is_empty()
     );
 
-    // Серверное копирование частями.
+    // Server-side copy in parts.
     let create = client
         .create_multipart_upload()
         .bucket("bkt")
@@ -544,7 +465,7 @@ async fn multipart_upload() {
         .unwrap();
     assert_eq!(get(&client, "big/copy").await, &parts[0][100..200]);
 
-    // Слишком маленькая часть и отмена.
+    // A part that is too small, and abort.
     let create = client
         .create_multipart_upload()
         .bucket("bkt")

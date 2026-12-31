@@ -1,4 +1,4 @@
-//! HTTP-сервер вокруг реализации S3.
+//! HTTP server around the S3 implementation.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let service = {
         let mut builder = S3ServiceBuilder::new(StorageBox::new(store));
-        // С настроенной аутентификацией анонимные запросы отклоняются.
+        // With authentication configured, anonymous requests are rejected.
         builder.set_auth(SimpleAuth::from_single(access_key, secret_key));
         builder.build()
     };
