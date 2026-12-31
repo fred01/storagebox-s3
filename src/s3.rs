@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::access::Scope;
 use crate::copy::Copier;
 use crate::sftp::{Conn, is_not_found};
 use crate::store::{Meta, Object as Opened, Precondition, Store, internal, key_path};
@@ -579,14 +580,15 @@ fn part_stream(store: Arc<Store>, part: PartFile) -> BoxStream<'static, S3Result
 
 #[async_trait::async_trait]
 impl S3 for StorageBox {
-    async fn list_buckets(&self, _: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
+    async fn list_buckets(&self, req: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
+        let scope = req.extensions.get::<Scope>().ok_or_else(|| s3_error!(AccessDenied))?;
         let conn = self.store.conn().await?;
         let mut buckets: Vec<Bucket> = self
             .store
             .read_dir(&conn, &self.store.path("buckets"))
             .await?
             .into_iter()
-            .filter(|(name, is_dir, _, _)| *is_dir && s3s::path::check_bucket_name(name))
+            .filter(|(name, is_dir, _, _)| *is_dir && s3s::path::check_bucket_name(name) && scope.includes(name))
             .map(|(name, _, _, modified)| Bucket {
                 name: Some(name),
                 creation_date: Some(Timestamp::from(modified)),

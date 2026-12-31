@@ -46,7 +46,25 @@ sudo cp contrib/storagebox-s3.service /etc/systemd/system/   # and fill in your 
 sudo systemctl daemon-reload && sudo systemctl enable --now storagebox-s3
 ```
 
+For [additional keys](#additional-keys), uncomment the `s3_keys` lines in the unit and put the file in `/etc/storagebox-s3/s3_keys` (mode 600).
+
 Secrets can be given as a value or as a file: `S3_SECRET_KEY` / `S3_SECRET_KEY_FILE`, `SFTP_PASSWORD` / `SFTP_PASSWORD_FILE`; the SFTP key only as `SFTP_KEY_FILE`. The service listens on `127.0.0.1`, TLS is the job of a reverse proxy.
+
+## Additional keys
+
+`S3_ACCESS_KEY` / `S3_SECRET_KEY` have access to everything. More keys, each limited to its own buckets, are read at startup from the file named by `S3_KEYS_FILE`, one key per line:
+
+```
+# access_key  secret_key                                        buckets
+photos        <photos-secret>                                    photos
+reports       <reports-secret>                                   reports,reports-archive
+```
+
+Fields are separated by spaces or tabs, buckets by commas without spaces. Lines starting with `#` are comments. A secret cannot contain spaces (`openssl rand -hex 24` makes a suitable one). With a mistake in the file, such as a repeated access key or a missing secret, the service does not start and names the line. Restart it after changing the file. The file holds secrets: keep it readable by the service only.
+
+In its own buckets such a key can read, write, list, delete and use multipart uploads; copying needs both the source and the destination to be its own. `ListBuckets` shows it only those buckets. It cannot create or delete buckets: do that with the main key. Every other request gets `AccessDenied`, including any to another bucket, whether that exists or not, and browser uploads with an HTML form (POST). A presigned URL allows what the key that signed it may do.
+
+Some clients try to create the bucket before uploading and fail with such a key; for rclone set `no_check_bucket = true`.
 
 ## Supported
 
@@ -54,7 +72,7 @@ Secrets can be given as a value or as a file: `S3_SECRET_KEY` / `S3_SECRET_KEY_F
 - Objects: put, get (including `Range`), head, delete, delete-objects, copy.
 - ListObjects v1 and v2: prefix, delimiter, pagination, `encoding-type=url`.
 - Multipart upload, including upload-part-copy.
-- SigV4 with a single key pair, presigned URLs. No anonymous access.
+- SigV4, presigned URLs. A main key pair and [keys limited to their buckets](#additional-keys). No anonymous access.
 - `Content-MD5` and `x-amz-checksum-*` (CRC32, CRC32C, CRC64NVME, SHA1, SHA256).
 - `If-Match` / `If-None-Match`.
 

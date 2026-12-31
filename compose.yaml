@@ -7,5 +7,7 @@ services:
     env_file: .env
     # For key authentication set SFTP_KEY_FILE=/run/secrets/sftp_key in .env
     # and uncomment. The file must be readable by the user with uid 10001.
+    # The same for S3_KEYS_FILE=/run/secrets/s3_keys.
     # volumes:
     #   - ./sftp_key:/run/secrets/sftp_key:ro
+    #   - ./s3_keys:/run/secrets/s3_keys:ro
