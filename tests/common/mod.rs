@@ -32,6 +32,11 @@ pub fn client_with(endpoint: &str, secret: &str) -> Client {
 
 /// A separate SFTP root for each test; `None` outside the script.
 pub async fn start() -> Option<(Server, Client)> {
+    start_as("test").await
+}
+
+/// `test` has a server with `copy-data`, `plain` has one without it.
+pub async fn start_as(user: &str) -> Option<(Server, Client)> {
     let Ok(host) = std::env::var("TEST_SFTP_HOST") else {
         assert!(std::env::var_os("CI").is_none(), "tests must not be skipped in CI");
         eprintln!("TEST_SFTP_HOST is not set, test skipped");
@@ -41,7 +46,7 @@ pub async fn start() -> Option<(Server, Client)> {
     let pool = Pool::new(SftpConfig {
         host,
         port: var("TEST_SFTP_PORT").parse().unwrap(),
-        user: "test".into(),
+        user: user.into(),
         password: Some(var("TEST_SFTP_PASSWORD")),
         key_file: None,
         host_fingerprint: var("TEST_SFTP_FINGERPRINT"),

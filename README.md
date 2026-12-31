@@ -64,7 +64,8 @@ No versioning, ACLs, policies, lifecycle or server-side encryption. Tags are not
 
 - **A single instance** of the service per `SFTP_ROOT` directory: write consistency relies on an in-memory lock. On Kubernetes use `replicas: 1` and `strategy: {type: Recreate}`, since `RollingUpdate` runs two instances for a while.
 - If the connection breaks during an overwrite, the object may lose its metadata: it is readable, but without `Content-Type`, custom headers and checksums, and its ETag ends in `-ext`. Repeat the write.
-- **Multipart assembly moves the data through the service** (reads the parts and writes the object again): SFTP cannot concatenate files on the server. Run the service close to the Storage Box. Assembly needs room for a second copy of the object.
+- **Multipart assembly and copying** are done by the SFTP server with the [`copy-data`](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL) extension, without moving the data through the service. If the server does not have it or a copy fails, the service reads the data and writes it again: run it close to the Storage Box. A multipart upload completed with a checksum of the whole object always takes that way. Either way a second copy of the object needs room.
+- After a copy made by the server, `CopyObject` keeps the ETag of the source (so a copy of a multipart object has a multipart ETag), and `UploadPartCopy` of anything but a whole object with an MD5 ETag returns an ETag that is not the MD5 of the part.
 - A key segment between `/` is at most 255 bytes after encoding (253 for directories).
 - Listing walks directories over SFTP and reads the ETag of every object separately: it is slow on large flat directories.
 - A Storage Box is RAID on a single server, not replicated storage. Keep irreplaceable data somewhere else too.
