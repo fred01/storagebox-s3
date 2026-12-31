@@ -29,6 +29,8 @@ aws --endpoint-url http://127.0.0.1:8014 s3 cp build.tar.gz s3://artifacts/app/b
 
 Клиенту нужен **path-style** адрес (`endpoint/bucket/key`); virtual-hosted-style не поддерживается.
 
+Готовый образ CI публикует после каждого изменения в `main`: `ghcr.io/fred01/storagebox-s3:<номер прогона>`.
+
 ## Что поддерживается
 
 - Бакеты: list, create, head, delete, location.
