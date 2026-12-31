@@ -47,6 +47,14 @@ struct PartMeta {
     etag: String,
 }
 
+/// A part that the request to complete an upload was checked against.
+#[derive(Clone)]
+struct PartFile {
+    path: String,
+    size: u64,
+    etag: String,
+}
+
 /// Result of writing a stream to a temporary file.
 struct Written {
     path: String,
@@ -240,29 +248,44 @@ impl StorageBox {
     }
 
     /// Concatenates the parts on the server, the same way.
-    async fn concatenate_on_server(&self, parts: &[(String, u64)], total: u64) -> S3Result<Option<String>> {
+    async fn concatenate_on_server(&self, parts: &[PartFile], total: u64) -> S3Result<Option<String>> {
         let conn = self.store.conn().await?;
         let Some(copier) = self.store.copier(&conn).await else {
             return Ok(None);
         };
         let tmp = self.store.tmp_path();
         let started = Instant::now();
-        let result = copier.concatenate(parts, &tmp).await;
+        let result = self.append_parts(&conn, &copier, parts, &tmp).await;
         let done = self.store.server_copy_done(&tmp, total, started, result).await?;
         Ok(done.then_some(tmp))
+    }
+
+    async fn append_parts(&self, conn: &Conn, copier: &Copier, parts: &[PartFile], tmp: &str) -> anyhow::Result<()> {
+        let target = copier.create(tmp).await?;
+        let mut total = 0;
+        for part in parts {
+            let source = {
+                let _guard = self.store.read_lock().await;
+                check_part(&self.store, conn, part).await?;
+                copier.open(&part.path).await?
+            };
+            // The handle keeps the checked contents if the part is uploaded again.
+            copier.append(source, part.size, &target, total).await?;
+            total += part.size;
+        }
+        copier.finish(target, total).await
     }
 
     /// Concatenates the parts by reading them and writing the object again.
     async fn concatenate_through_service(
         &self,
-        parts: &[(String, u64)],
+        parts: &[PartFile],
         total: u64,
         expected: Expected,
     ) -> S3Result<Written> {
         let store = self.store.clone();
-        let paths: Vec<String> = parts.iter().map(|(path, _)| path.clone()).collect();
-        let body = futures::stream::iter(paths)
-            .map(move |path| part_stream(store.clone(), path))
+        let body = futures::stream::iter(parts.to_vec())
+            .map(move |part| part_stream(store.clone(), part))
             .flatten();
         let written = self.receive(Box::pin(body), expected).await?;
         if written.size != total {
@@ -520,14 +543,31 @@ async fn file_body(object: Opened, start: u64, length: u64) -> S3Result<Streamin
     Ok(StreamingBlob::wrap(stream))
 }
 
+/// Fails if the part is not the one that was checked. Called under the read lock.
+async fn check_part(store: &Store, conn: &Conn, part: &PartFile) -> S3Result<()> {
+    let current: Option<PartMeta> = store.read_json(conn, &format!("{}.json", part.path)).await?;
+    if current.is_some_and(|m| m.etag == part.etag && m.size == part.size) {
+        Ok(())
+    } else {
+        Err(s3_error!(
+            InvalidPart,
+            "a part changed while the upload was being completed"
+        ))
+    }
+}
+
 /// Contents of a part file; opened when its turn comes.
-fn part_stream(store: Arc<Store>, path: String) -> BoxStream<'static, S3Result<Bytes>> {
+fn part_stream(store: Arc<Store>, part: PartFile) -> BoxStream<'static, S3Result<Bytes>> {
     let open = async move {
         let conn = store.conn().await?;
-        let file = match conn.sftp.open(path).await {
-            Ok(file) => file,
-            Err(e) if is_not_found(&e) => return Err(s3_error!(InvalidPart)),
-            Err(e) => return Err(internal(e)),
+        let file = {
+            let _guard = store.read_lock().await;
+            check_part(&store, &conn, &part).await?;
+            match conn.sftp.open(part.path).await {
+                Ok(file) => file,
+                Err(e) if is_not_found(&e) => return Err(s3_error!(InvalidPart)),
+                Err(e) => return Err(internal(e)),
+            }
         };
         Ok(ReaderStream::with_capacity(file, READ_CHUNK).map(move |chunk| {
             let _keep_alive = &conn;
@@ -1147,7 +1187,14 @@ impl S3 for StorageBox {
             let etag = format!("{}-{}", hex(&etag_hash.finalize()), parts.len());
             let total: u64 = parts.iter().map(|(_, p)| p.size).sum();
 
-            let files: Vec<(String, u64)> = parts.iter().map(|(n, p)| (format!("{dir}/{n}"), p.size)).collect();
+            let files: Vec<PartFile> = parts
+                .into_iter()
+                .map(|(number, part)| PartFile {
+                    path: format!("{dir}/{number}"),
+                    size: part.size,
+                    etag: part.etag,
+                })
+                .collect();
             // A checksum of the whole object needs its bytes: the server cannot compute it.
             let on_server = if full_object.is_empty() {
                 this.concatenate_on_server(&files, total).await?
@@ -1309,5 +1356,66 @@ mod tests {
         }
         assert!(store.read_dir(&conn, &store.path("tmp")).await.unwrap().is_empty());
         assert_eq!(store.server_copied(), 0);
+    }
+
+    fn body(data: &'static [u8]) -> Option<StreamingBlob> {
+        let chunks = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(data))]);
+        Some(StreamingBlob::wrap(chunks))
+    }
+
+    /// The parts are checked when the request arrives and assembled later.
+    #[tokio::test]
+    async fn part_replaced_before_assembly_is_not_assembled() {
+        // On the server and through the service.
+        for broken in [false, true] {
+            let Some(store) = store().await else { return };
+            let store = Arc::new(store);
+            store.break_copy.store(broken, Ordering::Relaxed);
+            let s3 = StorageBox::new(store.clone());
+            let create = CreateMultipartUploadInput::builder()
+                .bucket("bkt".into())
+                .key("key".into())
+                .build()
+                .unwrap();
+            let id = s3
+                .create_multipart_upload(request(create))
+                .await
+                .unwrap()
+                .output
+                .upload_id
+                .unwrap();
+            let upload = |data| {
+                UploadPartInput::builder()
+                    .bucket("bkt".into())
+                    .key("key".into())
+                    .upload_id(id.clone())
+                    .part_number(1)
+                    .body(body(data))
+                    .build()
+                    .unwrap()
+            };
+            let part = s3.upload_part(request(upload(b"validated"))).await.unwrap().output;
+            let complete = CompleteMultipartUploadInput::builder()
+                .bucket("bkt".into())
+                .key("key".into())
+                .upload_id(id.clone())
+                .multipart_upload(Some(CompletedMultipartUpload {
+                    parts: Some(vec![CompletedPart {
+                        part_number: Some(1),
+                        e_tag: part.e_tag,
+                        ..Default::default()
+                    }]),
+                }))
+                .build()
+                .unwrap();
+            let out = s3.complete_multipart_upload(request(complete)).await.unwrap().output;
+            // The same size, other bytes.
+            s3.upload_part(request(upload(b"replaced!"))).await.unwrap();
+
+            assert!(out.future.unwrap().await.is_err(), "broken={broken}");
+            assert!(store.open("bkt", "key").await.is_err(), "broken={broken}");
+            let conn = store.conn().await.unwrap();
+            assert!(store.read_dir(&conn, &store.path("tmp")).await.unwrap().is_empty());
+        }
     }
 }

@@ -18,7 +18,7 @@ use russh_sftp::protocol::SftpHandle;
 use s3s::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use uuid::Uuid;
 
 use crate::copy::Copier;
@@ -287,6 +287,12 @@ impl Store {
             meta,
             modified,
         })
+    }
+
+    /// Holds off changes of the tree, so that a file can be opened together
+    /// with its metadata.
+    pub async fn read_lock(&self) -> RwLockReadGuard<'_, ()> {
+        self.namespace.read().await
     }
 
     /// `None` if data has to be copied through the service.

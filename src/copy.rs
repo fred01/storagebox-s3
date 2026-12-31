@@ -99,28 +99,23 @@ impl Copier {
         self.finish(target, length).await
     }
 
-    /// Creates `path` from whole files, given with the sizes they must have.
-    pub async fn concatenate(&self, files: &[(String, u64)], path: &str) -> anyhow::Result<()> {
-        let target = self.create(path).await?;
-        let mut total = 0;
-        for (file, size) in files {
-            let source = self.open(file).await?;
-            // The file may have been replaced since its size was recorded.
-            let actual = self.size(&source).await?;
-            ensure!(actual == *size, "{file} has {actual} bytes instead of {size}");
-            self.copy(&source, 0, *size, &target, total).await?;
-            self.sftp.close(source).await?;
-            total += size;
-        }
-        self.finish(target, total).await
+    /// Copies the whole of an open file, which must have `size` bytes, to
+    /// position `at` of `to`.
+    pub async fn append(&self, from: SftpHandle, size: u64, to: &SftpHandle, at: u64) -> anyhow::Result<()> {
+        let actual = self.size(&from).await?;
+        ensure!(actual == size, "the source has {actual} bytes instead of {size}");
+        self.copy(&from, 0, size, to, at).await?;
+        self.sftp.close(from).await?;
+        Ok(())
     }
 
-    async fn create(&self, path: &str) -> anyhow::Result<SftpHandle> {
+    pub async fn create(&self, path: &str) -> anyhow::Result<SftpHandle> {
         let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
         Ok(self.sftp.open(path, flags, FileAttributes::empty()).await?.handle)
     }
 
-    async fn finish(&self, target: SftpHandle, expected: u64) -> anyhow::Result<()> {
+    /// Checks the size of the result and closes it.
+    pub async fn finish(&self, target: SftpHandle, expected: u64) -> anyhow::Result<()> {
         let size = self.size(&target).await?;
         ensure!(size == expected, "copied {size} bytes instead of {expected}");
         self.sftp.close(target).await?;
