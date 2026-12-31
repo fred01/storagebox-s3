@@ -211,20 +211,12 @@ impl StorageBox {
 
     /// Сохраняет принятый файл как часть загрузки и возвращает её ETag.
     async fn store_part(&self, dir: &str, number: i32, written: &Written) -> S3Result<String> {
-        let conn = self.store.conn().await?;
         let etag = hex(&written.md5);
         let meta = PartMeta {
             size: written.size,
             etag: etag.clone(),
         };
-        let meta_tmp = self.store.tmp_path();
-        self.store.write_json(&conn, &meta_tmp, &meta).await?;
-        self.store
-            .replace(&conn, &written.path, &format!("{dir}/{number}"))
-            .await?;
-        self.store
-            .replace(&conn, &meta_tmp, &format!("{dir}/{number}.json"))
-            .await?;
+        self.store.commit_part(&written.path, dir, number, &meta).await?;
         Ok(etag)
     }
 

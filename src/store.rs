@@ -68,6 +68,9 @@ pub struct Store {
     /// Чтение открывает файл и метаданные под read, изменения дерева идут под
     /// write. Поэтому сервис должен работать в одном экземпляре.
     namespace: RwLock<()>,
+    /// Имитация обрыва связи между подменой данных и метаданных.
+    #[cfg(test)]
+    interrupt_swap: std::sync::atomic::AtomicBool,
 }
 
 /// Ошибка SFTP, которую клиент S3 увидит как 500.
@@ -98,6 +101,8 @@ impl Store {
             pool,
             root: root.trim_end_matches('/').to_owned(),
             namespace: RwLock::new(()),
+            #[cfg(test)]
+            interrupt_swap: Default::default(),
         }
     }
 
@@ -305,8 +310,38 @@ impl Store {
                 self.mkdir_all(conn, parent).await?;
             }
         }
-        self.replace(conn, tmp, &data).await?;
-        self.replace(conn, &meta_tmp, &meta_path).await
+        self.swap(conn, tmp, &data, &meta_tmp, &meta_path).await
+    }
+
+    /// Подменяет файл с данными и его метаданные. Вызывается под write.
+    ///
+    /// Старые метаданные удаляются первыми: при обрыве на любом шаге у новых
+    /// данных не может оказаться прежний ETag, даже если размер совпал.
+    async fn swap(&self, conn: &Conn, tmp: &str, data: &str, meta_tmp: &str, meta: &str) -> S3Result<()> {
+        self.remove_if_exists(conn, meta).await?;
+        self.replace(conn, tmp, data).await?;
+        #[cfg(test)]
+        if self.interrupt_swap.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(internal("обрыв"));
+        }
+        self.replace(conn, meta_tmp, meta).await
+    }
+
+    /// Делает файл `tmp` частью multipart-загрузки в каталоге `dir`.
+    pub async fn commit_part<T: Serialize>(&self, tmp: &str, dir: &str, number: i32, meta: &T) -> S3Result<()> {
+        let conn = self.conn().await?;
+        let meta_tmp = self.tmp_path();
+        self.write_json(&conn, &meta_tmp, meta).await?;
+        // Под write, чтобы две загрузки одной части не перемешали данные и ETag.
+        let _guard = self.namespace.write().await;
+        self.swap(
+            &conn,
+            tmp,
+            &format!("{dir}/{number}"),
+            &meta_tmp,
+            &format!("{dir}/{number}.json"),
+        )
+        .await
     }
 
     /// Удаление отсутствующего объекта — успех, как в S3.
@@ -468,5 +503,66 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::sftp::SftpConfig;
+
+    /// Настоящий SFTP, как в `tests/e2e.rs`; `None` вне `scripts/integration-test.sh`.
+    async fn store() -> Option<Store> {
+        let Ok(host) = std::env::var("TEST_SFTP_HOST") else {
+            assert!(std::env::var_os("CI").is_none(), "в CI тесты не должны пропускаться");
+            return None;
+        };
+        let var = |name: &str| std::env::var(name).unwrap();
+        let pool = Pool::new(SftpConfig {
+            host,
+            port: var("TEST_SFTP_PORT").parse().unwrap(),
+            user: "test".into(),
+            password: Some(var("TEST_SFTP_PASSWORD")),
+            key_file: None,
+            host_fingerprint: var("TEST_SFTP_FINGERPRINT"),
+            connections: 1,
+        });
+        let store = Store::new(pool, &format!("unit-{}", Uuid::new_v4()));
+        store.init().await.unwrap();
+        store.create_bucket("bkt").await.unwrap();
+        Some(store)
+    }
+
+    async fn put(store: &Store, data: &[u8], etag: &str) -> S3Result<()> {
+        let conn = store.conn().await?;
+        let tmp = store.tmp_path();
+        let mut file = conn.sftp.create(tmp.as_str()).await.map_err(internal)?;
+        file.write_all(data).await.map_err(internal)?;
+        file.shutdown().await.map_err(internal)?;
+        let meta = Meta {
+            size: data.len() as u64,
+            etag: etag.into(),
+            ..Meta::default()
+        };
+        store.commit(&tmp, "bkt", "key", &meta, Precondition::default()).await
+    }
+
+    #[tokio::test]
+    async fn interrupted_overwrite_does_not_keep_stale_metadata() {
+        let Some(store) = store().await else { return };
+        put(&store, b"old!", "old-etag").await.unwrap();
+
+        store.interrupt_swap.store(true, Ordering::Relaxed);
+        put(&store, b"new!", "new-etag").await.unwrap_err();
+
+        let object = store.open("bkt", "key").await.unwrap();
+        assert_eq!(object.meta.size, 4);
+        assert!(
+            object.meta.etag.ends_with("-ext"),
+            "старый ETag у новых данных: {}",
+            object.meta.etag
+        );
     }
 }
