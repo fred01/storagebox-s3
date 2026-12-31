@@ -9,16 +9,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh_sftp::client::error::Error;
 use russh_sftp::client::fs::File;
+use russh_sftp::protocol::SftpHandle;
 use s3s::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::copy::Copier;
 use crate::keys;
 use crate::sftp::{Conn, Pool, is_not_found};
 
@@ -68,6 +71,11 @@ pub struct Store {
     /// Reads open the file and metadata under read, changes of the tree go under
     /// write. Therefore the service must run as a single instance.
     namespace: RwLock<()>,
+    /// Bytes copied by the server, without passing through the service.
+    server_copied: AtomicU64,
+    /// Makes the server reject `copy-data`.
+    #[cfg(test)]
+    pub(crate) break_copy: std::sync::atomic::AtomicBool,
     /// Imitates a lost connection between replacing the data and the metadata.
     #[cfg(test)]
     interrupt_swap: std::sync::atomic::AtomicBool,
@@ -101,6 +109,9 @@ impl Store {
             pool,
             root: root.trim_end_matches('/').to_owned(),
             namespace: RwLock::new(()),
+            server_copied: AtomicU64::new(0),
+            #[cfg(test)]
+            break_copy: Default::default(),
             #[cfg(test)]
             interrupt_swap: Default::default(),
         }
@@ -226,6 +237,33 @@ impl Store {
         let path = self.object_path("buckets", bucket, key)?;
         let conn = self.conn().await?;
         let _guard = self.namespace.read().await;
+        self.open_locked(conn, path, bucket, key).await
+    }
+
+    /// Like [`Store::open`], and opens the same file for a server-side copy,
+    /// if the server can do it. Both handles keep the current contents even if
+    /// the object is overwritten later.
+    pub async fn open_for_copy(&self, bucket: &str, key: &str) -> S3Result<(Object, Option<(Copier, SftpHandle)>)> {
+        let path = self.object_path("buckets", bucket, key)?;
+        let conn = self.conn().await?;
+        // Before the lock: it may have to wait for a free channel.
+        let copier = self.copier(&conn).await;
+        let _guard = self.namespace.read().await;
+        let object = self.open_locked(conn, path.clone(), bucket, key).await?;
+        let source = match copier {
+            Some(copier) => match copier.open(&path).await {
+                Ok(handle) => Some((copier, handle)),
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "server-side copy failed, copying through the service");
+                    None
+                }
+            },
+            None => None,
+        };
+        Ok((object, source))
+    }
+
+    async fn open_locked(&self, conn: Arc<Conn>, path: String, bucket: &str, key: &str) -> S3Result<Object> {
         let file = match conn.sftp.open(path).await {
             Ok(file) => file,
             Err(e) if is_not_found(&e) => {
@@ -249,6 +287,54 @@ impl Store {
             meta,
             modified,
         })
+    }
+
+    /// `None` if data has to be copied through the service.
+    pub async fn copier(&self, conn: &Arc<Conn>) -> Option<Copier> {
+        match conn.copier().await {
+            Ok(copier) => {
+                #[cfg(test)]
+                let copier = copier.map(|mut c| {
+                    c.broken = self.break_copy.load(Ordering::Relaxed);
+                    c
+                });
+                copier
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "no channel for a server-side copy");
+                None
+            }
+        }
+    }
+
+    /// Takes the outcome of a server-side copy of `size` bytes into the file `tmp`.
+    /// `false` means that it failed, `tmp` is removed and the copy has to be
+    /// made through the service.
+    pub async fn server_copy_done(
+        &self,
+        tmp: &str,
+        size: u64,
+        started: Instant,
+        result: anyhow::Result<()>,
+    ) -> S3Result<bool> {
+        match result {
+            Ok(()) => {
+                self.server_copied.fetch_add(size, Ordering::Relaxed);
+                tracing::info!(size, elapsed = ?started.elapsed(), "copied on the server");
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "server-side copy failed, copying through the service");
+                let conn = self.conn().await?;
+                self.remove_if_exists(&conn, tmp).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Bytes copied by the server since the start.
+    pub fn server_copied(&self) -> u64 {
+        self.server_copied.load(Ordering::Relaxed)
     }
 
     /// Turns the uploaded file `tmp` into an object. The temporary file is removed on error too.
@@ -509,14 +595,14 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::Ordering;
+pub(crate) mod tests {
+    use tokio::io::AsyncReadExt;
 
     use super::*;
     use crate::sftp::SftpConfig;
 
     /// A real SFTP server, as in `tests/e2e.rs`; `None` outside `scripts/integration-test.sh`.
-    async fn store() -> Option<Store> {
+    pub(crate) async fn store() -> Option<Store> {
         let Ok(host) = std::env::var("TEST_SFTP_HOST") else {
             assert!(std::env::var_os("CI").is_none(), "tests must not be skipped in CI");
             return None;
@@ -566,5 +652,47 @@ mod tests {
             "old ETag on new data: {}",
             object.meta.etag
         );
+    }
+
+    async fn contents(store: &Store, path: &str) -> Vec<u8> {
+        store.conn().await.unwrap().sftp.read(path).await.unwrap()
+    }
+
+    /// Both ways of reading the source see the object as it was opened.
+    #[tokio::test]
+    async fn source_overwritten_during_a_copy_keeps_its_old_contents() {
+        let Some(store) = store().await else { return };
+        put(&store, b"old!", "old-etag").await.unwrap();
+
+        let (mut object, source) = store.open_for_copy("bkt", "key").await.unwrap();
+        put(&store, b"newer", "new-etag").await.unwrap();
+
+        let (copier, handle) = source.expect("the test server has copy-data");
+        let tmp = store.tmp_path();
+        copier.copy_range(&handle, 0, 4, &tmp).await.unwrap();
+        assert_eq!(contents(&store, &tmp).await, b"old!");
+
+        let mut read = Vec::new();
+        object.file.read_to_end(&mut read).await.unwrap();
+        assert_eq!(read, b"old!");
+        assert_eq!(object.meta.etag, "old-etag");
+    }
+
+    #[tokio::test]
+    async fn failed_server_copy_leaves_nothing_behind() {
+        let Some(store) = store().await else { return };
+        put(&store, b"data", "etag").await.unwrap();
+        store.break_copy.store(true, Ordering::Relaxed);
+
+        let (_, source) = store.open_for_copy("bkt", "key").await.unwrap();
+        let (copier, handle) = source.expect("the test server has copy-data");
+        let tmp = store.tmp_path();
+        let result = copier.copy_range(&handle, 0, 4, &tmp).await;
+        assert!(result.is_err(), "the server accepted a handle that does not exist");
+        assert!(!store.server_copy_done(&tmp, 4, Instant::now(), result).await.unwrap());
+
+        let conn = store.conn().await.unwrap();
+        assert!(store.read_dir(&conn, &store.path("tmp")).await.unwrap().is_empty());
+        assert_eq!(store.server_copied(), 0);
     }
 }

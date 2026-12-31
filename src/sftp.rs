@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
@@ -14,9 +14,14 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_s
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error;
 use russh_sftp::protocol::StatusCode;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::copy::Copier;
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT_SECS: u64 = 60;
+/// Extra channels for server-side copies. OpenSSH allows 10 sessions per connection.
+const COPY_CHANNELS: usize = 4;
 
 #[derive(Clone)]
 pub struct SftpConfig {
@@ -53,6 +58,27 @@ impl client::Handler for Verifier {
 pub struct Conn {
     ssh: client::Handle<Verifier>,
     pub sftp: SftpSession,
+    copy_channels: Arc<Semaphore>,
+    /// The server turned out not to have `copy-data`.
+    no_copy_data: AtomicBool,
+}
+
+impl Conn {
+    /// A channel for a server-side copy, waits while too many are busy.
+    /// `None` if the server does not support copying.
+    pub async fn copier(self: &Arc<Self>) -> anyhow::Result<Option<Copier>> {
+        if self.no_copy_data.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let permit = self.copy_channels.clone().acquire_owned().await?;
+        let channel = self.ssh.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        let copier = Copier::start(channel.into_stream(), permit, self.clone()).await?;
+        if copier.is_none() {
+            self.no_copy_data.store(true, Ordering::Relaxed);
+        }
+        Ok(copier)
+    }
 }
 
 /// A connection and the time it was last checked.
@@ -122,8 +148,13 @@ impl Pool {
         let channel = ssh.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
         let sftp = SftpSession::new(channel.into_stream()).await?;
-        sftp.set_timeout(60);
-        Ok(Conn { ssh, sftp })
+        sftp.set_timeout(TIMEOUT_SECS);
+        Ok(Conn {
+            ssh,
+            sftp,
+            copy_channels: Arc::new(Semaphore::new(COPY_CHANNELS)),
+            no_copy_data: AtomicBool::new(false),
+        })
     }
 }
 

@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use russh_sftp::protocol::SftpHandle;
 use s3s::checksum::ChecksumHasher;
 use s3s::crypto::{Checksum as _, Md5};
 use s3s::dto::*;
@@ -19,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::copy::Copier;
 use crate::sftp::{Conn, is_not_found};
 use crate::store::{Meta, Object as Opened, Precondition, Store, internal, key_path};
 
@@ -209,24 +211,75 @@ impl StorageBox {
         }
     }
 
-    /// Stores a received file as a part of an upload and returns its ETag.
-    async fn store_part(&self, dir: &str, number: i32, written: &Written) -> S3Result<String> {
-        let etag = hex(&written.md5);
+    /// Stores the file `tmp` as a part of an upload and returns its ETag.
+    async fn store_part(&self, dir: &str, number: i32, tmp: &str, size: u64, etag: String) -> S3Result<String> {
         let meta = PartMeta {
-            size: written.size,
+            size,
             etag: etag.clone(),
         };
-        self.store.commit_part(&written.path, dir, number, &meta).await?;
+        self.store.commit_part(tmp, dir, number, &meta).await?;
         Ok(etag)
     }
 
-    async fn open_source(&self, source: &CopySource) -> S3Result<Opened> {
+    /// Copies a range of the source on the server into a new temporary file.
+    /// `None` means it has to be copied through the service.
+    async fn copy_on_server(
+        &self,
+        source: Option<(Copier, SftpHandle)>,
+        offset: u64,
+        length: u64,
+    ) -> S3Result<Option<String>> {
+        let Some((copier, handle)) = source else {
+            return Ok(None);
+        };
+        let tmp = self.store.tmp_path();
+        let started = Instant::now();
+        let result = copier.copy_range(&handle, offset, length, &tmp).await;
+        let done = self.store.server_copy_done(&tmp, length, started, result).await?;
+        Ok(done.then_some(tmp))
+    }
+
+    /// Concatenates the parts on the server, the same way.
+    async fn concatenate_on_server(&self, parts: &[(String, u64)], total: u64) -> S3Result<Option<String>> {
+        let conn = self.store.conn().await?;
+        let Some(copier) = self.store.copier(&conn).await else {
+            return Ok(None);
+        };
+        let tmp = self.store.tmp_path();
+        let started = Instant::now();
+        let result = copier.concatenate(parts, &tmp).await;
+        let done = self.store.server_copy_done(&tmp, total, started, result).await?;
+        Ok(done.then_some(tmp))
+    }
+
+    /// Concatenates the parts by reading them and writing the object again.
+    async fn concatenate_through_service(
+        &self,
+        parts: &[(String, u64)],
+        total: u64,
+        expected: Expected,
+    ) -> S3Result<Written> {
+        let store = self.store.clone();
+        let paths: Vec<String> = parts.iter().map(|(path, _)| path.clone()).collect();
+        let body = futures::stream::iter(paths)
+            .map(move |path| part_stream(store.clone(), path))
+            .flatten();
+        let written = self.receive(Box::pin(body), expected).await?;
+        if written.size != total {
+            let conn = self.store.conn().await?;
+            let _ = self.store.remove_if_exists(&conn, &written.path).await;
+            return Err(internal("parts were not read in full"));
+        }
+        Ok(written)
+    }
+
+    async fn open_source(&self, source: &CopySource) -> S3Result<(Opened, Option<(Copier, SftpHandle)>)> {
         match source {
             CopySource::Bucket {
                 bucket,
                 key,
                 version_id: None,
-            } => self.store.open(bucket, key).await,
+            } => self.store.open_for_copy(bucket, key).await,
             _ => Err(s3_error!(NotImplemented, "unsupported copy source")),
         }
     }
@@ -705,7 +758,7 @@ impl S3 for StorageBox {
         if input.copy_source_if_match.is_some() || input.copy_source_if_none_match.is_some() {
             return Err(s3_error!(NotImplemented, "conditional copy is not supported"));
         }
-        let source = self.open_source(&input.copy_source).await?;
+        let (source, on_server) = self.open_source(&input.copy_source).await?;
         let mut meta = source.meta.clone();
         if input
             .metadata_directive
@@ -720,14 +773,22 @@ impl S3 for StorageBox {
             meta.metadata = input.metadata;
         }
         let size = meta.size;
-        let body = file_body(source, 0, size).await?;
-        let written = self.receive(body, Expected::none()).await?;
-        if written.size != size {
-            return Err(internal("copy source was not read in full"));
-        }
-        meta.etag = hex(&written.md5);
+        // A copy made by the server keeps the ETag of the source: its bytes are
+        // not seen here, so it cannot be computed anew.
+        let tmp = match self.copy_on_server(on_server, 0, size).await? {
+            Some(tmp) => tmp,
+            None => {
+                let body = file_body(source, 0, size).await?;
+                let written = self.receive(body, Expected::none()).await?;
+                if written.size != size {
+                    return Err(internal("copy source was not read in full"));
+                }
+                meta.etag = hex(&written.md5);
+                written.path
+            }
+        };
         self.store
-            .commit(&written.path, &input.bucket, &input.key, &meta, Precondition::default())
+            .commit(&tmp, &input.bucket, &input.key, &meta, Precondition::default())
             .await?;
         Ok(S3Response::new(CopyObjectOutput {
             copy_object_result: Some(CopyObjectResult {
@@ -869,7 +930,9 @@ impl S3 for StorageBox {
         };
         let body = req.input.body.take().ok_or_else(|| s3_error!(IncompleteBody))?;
         let written = self.receive(body, expected).await?;
-        let etag = self.store_part(&dir, number, &written).await?;
+        let etag = self
+            .store_part(&dir, number, &written.path, written.size, hex(&written.md5))
+            .await?;
 
         let mut checksums = written.checksums;
         Ok(S3Response::new(UploadPartOutput {
@@ -895,7 +958,7 @@ impl S3 for StorageBox {
             let conn = self.store.conn().await?;
             self.upload(&conn, &i.upload_id, &i.bucket, &i.key).await?
         };
-        let source = self.open_source(&i.copy_source).await?;
+        let (source, on_server) = self.open_source(&i.copy_source).await?;
         let size = source.meta.size;
         let (start, length) = match &i.copy_source_range {
             None => (0, size),
@@ -905,12 +968,23 @@ impl S3 for StorageBox {
                 (r.start, r.end - r.start)
             }
         };
-        let body = file_body(source, start, length).await?;
-        let written = self.receive(body, Expected::none()).await?;
-        if written.size != length {
-            return Err(internal("copy source was not read in full"));
-        }
-        let etag = self.store_part(&dir, i.part_number, &written).await?;
+        let source_etag = source.meta.etag.clone();
+        let etag = match self.copy_on_server(on_server, start, length).await? {
+            Some(tmp) => {
+                let etag = copied_part_etag(&source_etag, size, start, length);
+                self.store_part(&dir, i.part_number, &tmp, length, etag).await?
+            }
+            None => {
+                let body = file_body(source, start, length).await?;
+                let written = self.receive(body, Expected::none()).await?;
+                if written.size != length {
+                    return Err(internal("copy source was not read in full"));
+                }
+                let etag = hex(&written.md5);
+                self.store_part(&dir, i.part_number, &written.path, length, etag)
+                    .await?
+            }
+        };
         Ok(S3Response::new(UploadPartCopyOutput {
             copy_part_result: Some(CopyPartResult {
                 e_tag: Some(ETag::Strong(etag)),
@@ -1073,34 +1147,34 @@ impl S3 for StorageBox {
             let etag = format!("{}-{}", hex(&etag_hash.finalize()), parts.len());
             let total: u64 = parts.iter().map(|(_, p)| p.size).sum();
 
-            let mut expected = Expected::none();
-            for name in full_object.keys() {
-                enable(&mut expected.hasher, name)?;
-            }
-            expected.checksums = full_object;
-
-            // SFTP cannot concatenate files on the server: parts go through the service.
-            let store = this.store.clone();
-            let paths: Vec<String> = parts.iter().map(|(n, _)| format!("{dir}/{n}")).collect();
-            let body = futures::stream::iter(paths)
-                .map(move |path| part_stream(store.clone(), path))
-                .flatten();
-            let written = this.receive(Box::pin(body), expected).await?;
-            let conn = this.store.conn().await?;
-            if written.size != total {
-                let _ = this.store.remove_if_exists(&conn, &written.path).await;
-                return Err(internal("parts were not read in full"));
-            }
+            let files: Vec<(String, u64)> = parts.iter().map(|(n, p)| (format!("{dir}/{n}"), p.size)).collect();
+            // A checksum of the whole object needs its bytes: the server cannot compute it.
+            let on_server = if full_object.is_empty() {
+                this.concatenate_on_server(&files, total).await?
+            } else {
+                None
+            };
+            let (tmp, checksums) = match on_server {
+                Some(tmp) => (tmp, HashMap::new()),
+                None => {
+                    let mut expected = Expected::none();
+                    for name in full_object.keys() {
+                        enable(&mut expected.hasher, name)?;
+                    }
+                    expected.checksums = full_object;
+                    let written = this.concatenate_through_service(&files, total, expected).await?;
+                    (written.path, written.checksums)
+                }
+            };
 
             let meta = Meta {
                 size: total,
                 etag: etag.clone(),
-                checksums: written.checksums,
+                checksums,
                 ..upload.meta
             };
-            this.store
-                .commit(&written.path, &bucket, &key, &meta, condition)
-                .await?;
+            this.store.commit(&tmp, &bucket, &key, &meta, condition).await?;
+            let conn = this.store.conn().await?;
             if let Err(error) = this.store.remove_tree(&conn, dir).await {
                 tracing::warn!(%error, "object assembled, but parts were not removed");
             }
@@ -1121,6 +1195,119 @@ impl S3 for StorageBox {
     }
 }
 
+/// ETag of a part copied by the server. The MD5 of its bytes is known only if it
+/// is the whole of a source whose ETag is an MD5. Otherwise it is derived from
+/// what was copied: it has the same form, but is not the MD5 of the part.
+fn copied_part_etag(source_etag: &str, size: u64, start: u64, length: u64) -> String {
+    if start == 0 && length == size && source_etag.len() == 32 && decode_md5(source_etag).is_ok() {
+        return source_etag.to_owned();
+    }
+    let mut hash = Md5::new();
+    hash.update(format!("{source_etag}:{start}:{length}").as_bytes());
+    hex(&hash.finalize())
+}
+
 fn decode_md5(etag: &str) -> S3Result<[u8; 16]> {
     u128::from_str_radix(etag, 16).map(u128::to_be_bytes).map_err(internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::store::tests::store;
+
+    fn request<T>(input: T) -> S3Request<T> {
+        S3Request {
+            input,
+            method: Default::default(),
+            uri: Default::default(),
+            headers: Default::default(),
+            extensions: Default::default(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn operations_fall_back_when_the_server_rejects_the_copy() {
+        let Some(store) = store().await else { return };
+        let store = Arc::new(store);
+        store.break_copy.store(true, Ordering::Relaxed);
+        let s3 = StorageBox::new(store.clone());
+        let put = PutObjectInput::builder()
+            .bucket("bkt".into())
+            .key("source".into())
+            .body(Some(StreamingBlob::wrap(futures::stream::iter([Ok::<
+                _,
+                std::io::Error,
+            >(
+                Bytes::from_static(b"0123456789"),
+            )]))))
+            .build()
+            .unwrap();
+        s3.put_object(request(put)).await.unwrap();
+
+        let source = || CopySource::Bucket {
+            bucket: "bkt".into(),
+            key: "source".into(),
+            version_id: None,
+        };
+        let copy = CopyObjectInput::builder()
+            .bucket("bkt".into())
+            .key("copy".into())
+            .copy_source(source())
+            .build()
+            .unwrap();
+        s3.copy_object(request(copy)).await.unwrap();
+
+        let create = CreateMultipartUploadInput::builder()
+            .bucket("bkt".into())
+            .key("joined".into())
+            .build()
+            .unwrap();
+        let id = s3
+            .create_multipart_upload(request(create))
+            .await
+            .unwrap()
+            .output
+            .upload_id
+            .unwrap();
+        let part = UploadPartCopyInput::builder()
+            .bucket("bkt".into())
+            .key("joined".into())
+            .upload_id(id.clone())
+            .part_number(1)
+            .copy_source(source())
+            .copy_source_range(Some("bytes=2-5".into()))
+            .build()
+            .unwrap();
+        let part = s3.upload_part_copy(request(part)).await.unwrap().output;
+        let complete = CompleteMultipartUploadInput::builder()
+            .bucket("bkt".into())
+            .key("joined".into())
+            .upload_id(id)
+            .multipart_upload(Some(CompletedMultipartUpload {
+                parts: Some(vec![CompletedPart {
+                    part_number: Some(1),
+                    e_tag: part.copy_part_result.unwrap().e_tag,
+                    ..Default::default()
+                }]),
+            }))
+            .build()
+            .unwrap();
+        let out = s3.complete_multipart_upload(request(complete)).await.unwrap().output;
+        out.future.unwrap().await.unwrap();
+
+        let conn = store.conn().await.unwrap();
+        for (key, expected) in [("copy", "0123456789"), ("joined", "2345")] {
+            let data = conn.sftp.read(store.path(&format!("buckets/bkt/{key}"))).await.unwrap();
+            assert_eq!(data, expected.as_bytes(), "{key}");
+        }
+        assert!(store.read_dir(&conn, &store.path("tmp")).await.unwrap().is_empty());
+        assert_eq!(store.server_copied(), 0);
+    }
 }
