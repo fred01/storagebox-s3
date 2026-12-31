@@ -26,6 +26,9 @@ LoadCredential=s3_secret_key:/etc/storagebox-s3/s3_secret_key
 LoadCredential=sftp_key:/etc/storagebox-s3/sftp_key
 Environment=S3_SECRET_KEY_FILE=%d/s3_secret_key
 Environment=SFTP_KEY_FILE=%d/sftp_key
+# Additional keys limited to their buckets, see the README:
+#LoadCredential=s3_keys:/etc/storagebox-s3/s3_keys
+#Environment=S3_KEYS_FILE=%d/s3_keys
 # For password authentication replace the two sftp_key lines with these:
 #LoadCredential=sftp_password:/etc/storagebox-s3/sftp_password
 #Environment=SFTP_PASSWORD_FILE=%d/sftp_password

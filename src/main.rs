@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use clap::Parser;
+use storagebox_s3::access::Keys;
 use storagebox_s3::sftp::{Pool, SftpConfig};
 use storagebox_s3::store::Store;
 use tokio::signal::unix::{SignalKind, signal};
@@ -21,6 +22,9 @@ struct Args {
     /// File with the S3 secret key, instead of S3_SECRET_KEY.
     #[arg(long, env = "S3_SECRET_KEY_FILE")]
     secret_key_file: Option<PathBuf>,
+    /// File with additional keys, each limited to its own buckets.
+    #[arg(long, env = "S3_KEYS_FILE")]
+    keys_file: Option<PathBuf>,
     #[arg(long, env = "SFTP_HOST")]
     sftp_host: String,
     #[arg(long, env = "SFTP_PORT", default_value_t = 23)]
@@ -59,6 +63,17 @@ fn secret(name: &str, value: Option<String>, file: Option<PathBuf>) -> anyhow::R
     Ok(Some(text.to_owned()))
 }
 
+/// Adds the keys of S3_KEYS_FILE, if it is set.
+fn add_keys_file(keys: &mut Keys, file: Option<PathBuf>) -> anyhow::Result<()> {
+    let Some(file) = file.filter(|f| !f.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    std::fs::read_to_string(&file)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| keys.add_limited(&text))
+        .with_context(|| format!("S3_KEYS_FILE: {}", file.display()))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -70,6 +85,8 @@ async fn main() -> anyhow::Result<()> {
     ensure!(!args.access_key.is_empty(), "S3_ACCESS_KEY must not be empty");
     let secret_key = secret("S3_SECRET_KEY", args.secret_key, args.secret_key_file)?
         .context("set S3_SECRET_KEY or S3_SECRET_KEY_FILE")?;
+    let mut keys = Keys::new(&args.access_key, &secret_key);
+    add_keys_file(&mut keys, args.keys_file)?;
     let sftp_password = secret("SFTP_PASSWORD", args.sftp_password, args.sftp_password_file)?;
 
     let pool = Pool::new(SftpConfig {
@@ -100,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!("listening on {}", listener.local_addr()?);
     let mut terminate = signal(SignalKind::terminate())?;
-    storagebox_s3::server::serve(listener, store, &args.access_key, &secret_key, async move {
+    storagebox_s3::server::serve(listener, store, keys, async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = terminate.recv() => {}
@@ -112,6 +129,21 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_file_is_optional_and_named_in_errors() {
+        let mut keys = Keys::new("main", "secret");
+        add_keys_file(&mut keys, None).unwrap();
+        add_keys_file(&mut keys, Some(PathBuf::new())).unwrap();
+
+        let file = std::env::temp_dir().join(format!("keys-{}", uuid::Uuid::new_v4()));
+        let mut error = |file: &PathBuf| format!("{:#}", add_keys_file(&mut keys, Some(file.clone())).unwrap_err());
+        assert!(error(&file).contains("S3_KEYS_FILE"), "no file");
+        std::fs::write(&file, "app hidden\n").unwrap();
+        let message = error(&file);
+        assert!(message.contains("line 1") && !message.contains("hidden"), "{message}");
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn secret_comes_from_value_or_file() {
