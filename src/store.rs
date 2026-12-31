@@ -1,10 +1,10 @@
-//! Хранение объектов на SFTP.
+//! Object storage over SFTP.
 //!
 //! ```text
-//! <root>/buckets/<bucket>/...  данные объектов (пути см. в `keys`)
-//! <root>/meta/<bucket>/...     JSON с ETag и заголовками, то же дерево
-//! <root>/uploads/<id>/...      незавершённые multipart-загрузки
-//! <root>/tmp/                  файлы до атомарного переименования
+//! <root>/buckets/<bucket>/...  object data (for paths see `keys`)
+//! <root>/meta/<bucket>/...     JSON with ETag and headers, the same tree
+//! <root>/uploads/<id>/...      unfinished multipart uploads
+//! <root>/tmp/                  files before the atomic rename
 //! ```
 
 use std::collections::HashMap;
@@ -32,12 +32,12 @@ pub struct Meta {
     pub content_language: Option<String>,
     pub cache_control: Option<String>,
     pub metadata: Option<HashMap<String, String>>,
-    /// Имя заголовка `x-amz-checksum-*` → значение.
+    /// `x-amz-checksum-*` header name to value.
     #[serde(default)]
     pub checksums: HashMap<String, String>,
 }
 
-/// Открытый объект. `conn` держит соединение живым, пока читается файл.
+/// An open object. `conn` keeps the connection alive while the file is read.
 pub struct Object {
     pub conn: Arc<Conn>,
     pub file: File,
@@ -46,36 +46,36 @@ pub struct Object {
 }
 
 pub struct Entry {
-    /// Часть ключа; у каталогов заканчивается на `/`.
+    /// Part of the key; ends with `/` for directories.
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
     pub modified: SystemTime,
 }
 
-/// Условие на существующий объект, проверяется атомарно с записью.
+/// Condition on the existing object, checked atomically with the write.
 #[derive(Default)]
 pub struct Precondition {
     /// `If-None-Match: *`
     pub must_not_exist: bool,
-    /// `If-Match`: `Some(None)` — объект должен быть, ETag любой.
+    /// `If-Match`: `Some(None)` means the object must exist, with any ETag.
     pub must_match: Option<Option<String>>,
 }
 
 pub struct Store {
     pool: Pool,
     root: String,
-    /// Чтение открывает файл и метаданные под read, изменения дерева идут под
-    /// write. Поэтому сервис должен работать в одном экземпляре.
+    /// Reads open the file and metadata under read, changes of the tree go under
+    /// write. Therefore the service must run as a single instance.
     namespace: RwLock<()>,
-    /// Имитация обрыва связи между подменой данных и метаданных.
+    /// Imitates a lost connection between replacing the data and the metadata.
     #[cfg(test)]
     interrupt_swap: std::sync::atomic::AtomicBool,
 }
 
-/// Ошибка SFTP, которую клиент S3 увидит как 500.
+/// An SFTP error that the S3 client sees as 500.
 pub fn internal(error: impl std::fmt::Display) -> s3s::S3Error {
-    tracing::error!(%error, "ошибка хранилища");
+    tracing::error!(%error, "storage error");
     s3_error!(InternalError, "storage backend error")
 }
 
@@ -123,7 +123,7 @@ impl Store {
         Ok(self.path(&format!("{tree}/{bucket}/{}", key_path(key)?)))
     }
 
-    /// Создаёт служебные каталоги. Вызывается при старте.
+    /// Creates the service directories. Called at startup.
     pub async fn init(&self) -> S3Result<()> {
         let conn = self.conn().await?;
         let _ = conn.sftp.create_dir(self.root.clone()).await;
@@ -152,7 +152,7 @@ impl Store {
 
     async fn mkdir_all(&self, conn: &Conn, dir: &str) -> S3Result<()> {
         let mut missing = vec![dir];
-        // Поднимаемся, пока не найдём, где можно создать, затем идём обратно.
+        // Go up until a directory can be created, then come back down.
         while let Some(&current) = missing.last() {
             match conn.sftp.create_dir(current).await {
                 Ok(()) => {
@@ -173,12 +173,12 @@ impl Store {
         Ok(())
     }
 
-    /// Переименование с заменой назначения.
+    /// Rename that replaces the destination.
     pub async fn replace(&self, conn: &Conn, from: &str, to: &str) -> S3Result<()> {
         if conn.sftp.posix_rename(from, to).await.map_err(internal)? {
             return Ok(());
         }
-        // Сервер без posix-rename@openssh.com: замена не атомарна.
+        // A server without posix-rename@openssh.com: the replacement is not atomic.
         self.remove_if_exists(conn, to).await?;
         conn.sftp.rename(from, to).await.map_err(internal)
     }
@@ -198,7 +198,7 @@ impl Store {
         file.shutdown().await.map_err(internal)
     }
 
-    /// `None`, если файла нет или он не разбирается.
+    /// `None` if the file is missing or cannot be parsed.
     pub async fn read_json<T: serde::de::DeserializeOwned>(&self, conn: &Conn, path: &str) -> S3Result<Option<T>> {
         match conn.sftp.read(path).await {
             Ok(data) => Ok(serde_json::from_slice(&data).ok()),
@@ -207,8 +207,8 @@ impl Store {
         }
     }
 
-    /// Метаданные объекта. Если файл изменили в обход сервиса, записанный ETag
-    /// уже неверен, и вместо него выдаётся заведомо не похожий на MD5.
+    /// Object metadata. If the file was changed bypassing the service, the stored
+    /// ETag is wrong, and one that clearly does not look like MD5 is returned.
     pub async fn meta(&self, conn: &Conn, bucket: &str, key: &str, size: u64, modified: SystemTime) -> S3Result<Meta> {
         let path = self.object_path("meta", bucket, key)?;
         let stored: Option<Meta> = self.read_json(conn, &path).await?;
@@ -238,7 +238,9 @@ impl Store {
         if stat.is_dir() {
             return Err(s3_error!(NoSuchKey));
         }
-        let size = stat.size.ok_or_else(|| internal("сервер не сообщил размер файла"))?;
+        let size = stat
+            .size
+            .ok_or_else(|| internal("server did not report the file size"))?;
         let modified = modified_time(stat.mtime);
         let meta = self.meta(&conn, bucket, key, size, modified).await?;
         Ok(Object {
@@ -249,7 +251,7 @@ impl Store {
         })
     }
 
-    /// Делает загруженный файл `tmp` объектом. Временный файл удаляется и при ошибке.
+    /// Turns the uploaded file `tmp` into an object. The temporary file is removed on error too.
     pub async fn commit(
         &self,
         tmp: &str,
@@ -313,26 +315,26 @@ impl Store {
         self.swap(conn, tmp, &data, &meta_tmp, &meta_path).await
     }
 
-    /// Подменяет файл с данными и его метаданные. Вызывается под write.
+    /// Replaces a data file and its metadata. Called under write.
     ///
-    /// Старые метаданные удаляются первыми: при обрыве на любом шаге у новых
-    /// данных не может оказаться прежний ETag, даже если размер совпал.
+    /// The old metadata is removed first: if interrupted at any step, new data
+    /// cannot end up with the previous ETag, even when the size is the same.
     async fn swap(&self, conn: &Conn, tmp: &str, data: &str, meta_tmp: &str, meta: &str) -> S3Result<()> {
         self.remove_if_exists(conn, meta).await?;
         self.replace(conn, tmp, data).await?;
         #[cfg(test)]
         if self.interrupt_swap.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(internal("обрыв"));
+            return Err(internal("interrupted"));
         }
         self.replace(conn, meta_tmp, meta).await
     }
 
-    /// Делает файл `tmp` частью multipart-загрузки в каталоге `dir`.
+    /// Turns the file `tmp` into a part of the multipart upload in `dir`.
     pub async fn commit_part<T: Serialize>(&self, tmp: &str, dir: &str, number: i32, meta: &T) -> S3Result<()> {
         let conn = self.conn().await?;
         let meta_tmp = self.tmp_path();
         self.write_json(&conn, &meta_tmp, meta).await?;
-        // Под write, чтобы две загрузки одной части не перемешали данные и ETag.
+        // Under write so that two uploads of one part do not mix data and ETag.
         let _guard = self.namespace.write().await;
         self.swap(
             &conn,
@@ -344,7 +346,7 @@ impl Store {
         .await
     }
 
-    /// Удаление отсутствующего объекта — успех, как в S3.
+    /// Deleting a missing object succeeds, as in S3.
     pub async fn delete(&self, bucket: &str, key: &str) -> S3Result<()> {
         let data = self.object_path("buckets", bucket, key)?;
         let meta = self.object_path("meta", bucket, key)?;
@@ -353,7 +355,7 @@ impl Store {
         self.require_bucket(&conn, bucket).await?;
         for (tree, path) in [("buckets", data), ("meta", meta)] {
             self.remove_if_exists(&conn, &path).await?;
-            // Убираем опустевшие каталоги, иначе они всплывут как префиксы.
+            // Remove emptied directories, otherwise they would show up as prefixes.
             let stop = self.path(&format!("{tree}/{bucket}"));
             let mut current = path.as_str();
             while let Some((parent, _)) = current.rsplit_once('/') {
@@ -387,11 +389,11 @@ impl Store {
         {
             return Err(s3_error!(BucketNotEmpty));
         }
-        // Метаданные без объектов (например, после удаления файлов вручную) не нужны.
+        // Metadata without objects (say, after files were deleted by hand) is not needed.
         self.remove_tree(&conn, self.path(&format!("meta/{bucket}"))).await
     }
 
-    /// Удаляет дерево, если в нём только пустые каталоги.
+    /// Removes a tree if it holds only empty directories.
     async fn remove_empty_tree(&self, conn: &Conn, root: String) -> S3Result<bool> {
         let mut pending = vec![root];
         let mut dirs = Vec::new();
@@ -435,7 +437,7 @@ impl Store {
         Ok(())
     }
 
-    /// Имена, размеры и время изменения в каталоге. Отсутствующий каталог пуст.
+    /// Names, sizes and modification times in a directory. A missing directory is empty.
     pub async fn read_dir(&self, conn: &Conn, path: &str) -> S3Result<Vec<(String, bool, u64, SystemTime)>> {
         match conn.sftp.read_dir(path).await {
             Ok(entries) => Ok(entries
@@ -454,7 +456,7 @@ impl Store {
         }
     }
 
-    /// Содержимое каталога объектов в порядке S3-ключей.
+    /// Contents of an object directory in S3 key order.
     pub async fn entries(&self, conn: &Conn, bucket: &str, dir_key: &str) -> S3Result<Vec<Entry>> {
         let mut path = self.path(&format!("buckets/{bucket}"));
         if let Some(dirs) = dir_key.strip_suffix('/') {
@@ -484,7 +486,7 @@ impl Store {
         Ok(entries)
     }
 
-    /// Удаляет брошенные временные файлы и multipart-загрузки.
+    /// Removes abandoned temporary files and multipart uploads.
     pub async fn sweep(&self) -> S3Result<()> {
         let conn = self.conn().await?;
         let older_than = |time: SystemTime, days: u64| {
@@ -513,10 +515,10 @@ mod tests {
     use super::*;
     use crate::sftp::SftpConfig;
 
-    /// Настоящий SFTP, как в `tests/e2e.rs`; `None` вне `scripts/integration-test.sh`.
+    /// A real SFTP server, as in `tests/e2e.rs`; `None` outside `scripts/integration-test.sh`.
     async fn store() -> Option<Store> {
         let Ok(host) = std::env::var("TEST_SFTP_HOST") else {
-            assert!(std::env::var_os("CI").is_none(), "в CI тесты не должны пропускаться");
+            assert!(std::env::var_os("CI").is_none(), "tests must not be skipped in CI");
             return None;
         };
         let var = |name: &str| std::env::var(name).unwrap();
@@ -561,7 +563,7 @@ mod tests {
         assert_eq!(object.meta.size, 4);
         assert!(
             object.meta.etag.ends_with("-ext"),
-            "старый ETag у новых данных: {}",
+            "old ETag on new data: {}",
             object.meta.etag
         );
     }

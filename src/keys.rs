@@ -1,12 +1,12 @@
-//! Отображение S3-ключей в пути на файловой системе.
+//! Mapping of S3 keys to file system paths.
 //!
-//! В S3 одновременно могут существовать ключи `a` и `a/b`, а в файловой системе
-//! файл и каталог с одним именем — нет. Поэтому каталогам добавляется суффикс
-//! `~d`, а `~` в самих именах экранируется, так что имя файла на `~d` не
-//! заканчивается никогда. Пустой сегмент (ключи вида `dir/`) — файл `~`.
+//! S3 allows both the keys `a` and `a/b`, while a file system cannot hold a file
+//! and a directory with the same name. So directories get the suffix `~d`, and
+//! `~` inside names is escaped, which means a file name never ends in `~d`.
+//! An empty segment (keys like `dir/`) is the file `~`.
 
 const DIR_SUFFIX: &str = "~d";
-/// Ограничение файловой системы на длину имени в байтах.
+/// File system limit on the length of a name, in bytes.
 const NAME_MAX: usize = 255;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub fn encode_dir(segment: &str) -> Result<String, KeyTooLong> {
     }
 }
 
-/// Относительный путь объекта внутри бакета.
+/// Path of an object relative to its bucket.
 pub fn encode_key(key: &str) -> Result<String, KeyTooLong> {
     let mut segments: Vec<&str> = key.split('/').collect();
     let leaf = encode_segment(segments.pop().unwrap_or_default());
@@ -70,8 +70,8 @@ pub fn encode_key(key: &str) -> Result<String, KeyTooLong> {
     Ok(path)
 }
 
-/// Обратное преобразование имени из каталога: (часть ключа, это каталог).
-/// `None` — имя, которое сервис не создавал и прочитать не может.
+/// Reverse mapping of a directory entry name: (part of the key, is a directory).
+/// `None` is a name the service did not create and cannot read.
 pub fn decode_name(name: &str, is_dir: bool) -> Option<(String, bool)> {
     if is_dir {
         let segment = decode_segment(name.strip_suffix(DIR_SUFFIX)?)?;
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for segment in ["", ".", "..", "plain", "a~b~", "tab\there", "привет %+ .tar.gz"] {
+        for segment in ["", ".", "..", "plain", "a~b~", "tab\there", "héllo %+ .tar.gz"] {
             let file = encode_segment(segment);
             assert_eq!(decode_name(&file, false), Some((segment.to_owned(), false)));
             let dir = encode_dir(segment).unwrap();

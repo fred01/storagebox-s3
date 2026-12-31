@@ -1,15 +1,15 @@
 # storagebox-s3
 
-S3-совместимый сервис поверх [Hetzner Storage Box](https://www.hetzner.com/storage/storage-box/) — дешёвое хранилище артефактов сборки. Протокол S3 берётся из [`s3s`](https://github.com/Nugine/s3s), до Storage Box сервис ходит по SFTP.
+S3-compatible API for [Hetzner Storage Box](https://www.hetzner.com/storage/storage-box/) over SFTP. The S3 protocol comes from [`s3s`](https://github.com/Nugine/s3s).
 
 ```
-S3-клиент ──HTTP/SigV4──▶ storagebox-s3 ──SFTP──▶ Storage Box
+S3 client ──HTTP/SigV4──▶ storagebox-s3 ──SFTP──▶ Storage Box
 ```
 
-## Запуск
+## Running
 
-1. В панели Hetzner включите у Storage Box **SSH support** (порт 23).
-2. Создайте `.env` по образцу и заполните:
+1. Enable **SSH support** (port 23) for the Storage Box in the Hetzner console.
+2. Create `.env` from the example and fill it in:
 
    ```sh
    cp .env.example .env && chmod 600 .env
@@ -19,57 +19,76 @@ S3-клиент ──HTTP/SigV4──▶ storagebox-s3 ──SFTP──▶ Stor
 
 3. `docker compose up -d --build`
 
-Сервис слушает `127.0.0.1:8014`. Для доступа снаружи поставьте перед ним reverse proxy с TLS: прокси должен передавать `Host` без изменений (он входит в подпись) и не ограничивать размер тела запроса.
+The service listens on `127.0.0.1:8014`. For outside access put a reverse proxy with TLS in front of it: the proxy must pass `Host` unchanged (it is part of the signature) and must not limit the request body size.
 
 ```sh
-export AWS_ACCESS_KEY_ID=factory AWS_SECRET_ACCESS_KEY=... AWS_DEFAULT_REGION=us-east-1
-aws --endpoint-url http://127.0.0.1:8014 s3 mb s3://artifacts
-aws --endpoint-url http://127.0.0.1:8014 s3 cp build.tar.gz s3://artifacts/app/build.tar.gz
+export AWS_ACCESS_KEY_ID=my-access-key AWS_SECRET_ACCESS_KEY=... AWS_DEFAULT_REGION=us-east-1
+aws --endpoint-url http://127.0.0.1:8014 s3 mb s3://my-bucket
+aws --endpoint-url http://127.0.0.1:8014 s3 cp file.tar.gz s3://my-bucket/path/file.tar.gz
 ```
 
-Клиенту нужен **path-style** адрес (`endpoint/bucket/key`); virtual-hosted-style не поддерживается.
+Clients must use **path-style** addressing (`endpoint/bucket/key`); virtual-hosted-style is not supported.
 
-Готовый образ CI публикует после каждого изменения в `main`: `ghcr.io/fred01/storagebox-s3:<номер прогона>`.
+CI publishes an image after every change in `main`: `ghcr.io/fred01/storagebox-s3:<run number>`.
 
-## Что поддерживается
+## systemd
 
-- Бакеты: list, create, head, delete, location.
-- Объекты: put, get (включая `Range`), head, delete, delete-objects, copy.
-- ListObjects v1 и v2: prefix, delimiter, пагинация, `encoding-type=url`.
-- Multipart upload, включая upload-part-copy.
-- SigV4 с одной парой ключей, presigned URL. Анонимного доступа нет.
-- `Content-MD5` и `x-amz-checksum-*` (CRC32, CRC32C, CRC64NVME, SHA1, SHA256).
+Without Docker: a static binary for ARM64 (`aarch64-unknown-linux-musl`) is in the [releases](https://github.com/fred01/storagebox-s3/releases).
+
+```sh
+sha256sum -c storagebox-s3-aarch64-unknown-linux-musl.sha256
+sudo install -m 755 storagebox-s3-aarch64-unknown-linux-musl /usr/local/bin/storagebox-s3
+sudo install -d -m 700 /etc/storagebox-s3
+openssl rand -hex 24 | sudo tee /etc/storagebox-s3/s3_secret_key >/dev/null
+sudo install -m 600 sftp_key /etc/storagebox-s3/sftp_key   # without a passphrase
+sudo chmod 600 /etc/storagebox-s3/s3_secret_key /etc/storagebox-s3/sftp_key
+sudo cp contrib/storagebox-s3.service /etc/systemd/system/   # and fill in your SFTP_*
+sudo systemctl daemon-reload && sudo systemctl enable --now storagebox-s3
+```
+
+Secrets can be given as a value or as a file: `S3_SECRET_KEY` / `S3_SECRET_KEY_FILE`, `SFTP_PASSWORD` / `SFTP_PASSWORD_FILE`; the SFTP key only as `SFTP_KEY_FILE`. The service listens on `127.0.0.1`, TLS is the job of a reverse proxy.
+
+## Supported
+
+- Buckets: list, create, head, delete, location.
+- Objects: put, get (including `Range`), head, delete, delete-objects, copy.
+- ListObjects v1 and v2: prefix, delimiter, pagination, `encoding-type=url`.
+- Multipart upload, including upload-part-copy.
+- SigV4 with a single key pair, presigned URLs. No anonymous access.
+- `Content-MD5` and `x-amz-checksum-*` (CRC32, CRC32C, CRC64NVME, SHA1, SHA256).
 - `If-Match` / `If-None-Match`.
 
-Нет версионирования, ACL, политик, lifecycle, шифрования на стороне сервера. Теги не сохраняются (запрос тегов объекта возвращает пустой список).
+No versioning, ACLs, policies, lifecycle or server-side encryption. Tags are not stored (a request for object tags returns an empty list).
 
-## Ограничения
+## Limitations
 
-- **Один экземпляр** сервиса на один каталог `SFTP_ROOT`: согласованность записи обеспечивается блокировкой в памяти. В Kubernetes нужны `replicas: 1` и `strategy: {type: Recreate}` — при `RollingUpdate` два экземпляра какое-то время работают одновременно.
-- Если связь оборвётся во время перезаписи, у объекта могут пропасть метаданные: он читается, но без `Content-Type`, пользовательских заголовков и контрольных сумм, а ETag оканчивается на `-ext`. Повторите запись.
-- **Сборка multipart гоняет данные через сервис** (читает части и пишет объект заново): SFTP не умеет склеивать файлы на сервере. Держите сервис поближе к Storage Box — например, в том же регионе Hetzner. На время сборки нужно место под вторую копию объекта.
-- Отрезок ключа между `/` — не длиннее 255 байт после кодирования (каталоги — 253).
-- Листинг обходит каталоги по SFTP и читает ETag каждого объекта отдельно: на больших плоских каталогах он медленный.
-- Storage Box — это RAID на одном сервере, а не реплицированное облачное хранилище. Незаменимое храните ещё где-то.
+- **A single instance** of the service per `SFTP_ROOT` directory: write consistency relies on an in-memory lock. On Kubernetes use `replicas: 1` and `strategy: {type: Recreate}`, since `RollingUpdate` runs two instances for a while.
+- If the connection breaks during an overwrite, the object may lose its metadata: it is readable, but without `Content-Type`, custom headers and checksums, and its ETag ends in `-ext`. Repeat the write.
+- **Multipart assembly moves the data through the service** (reads the parts and writes the object again): SFTP cannot concatenate files on the server. Run the service close to the Storage Box. Assembly needs room for a second copy of the object.
+- A key segment between `/` is at most 255 bytes after encoding (253 for directories).
+- Listing walks directories over SFTP and reads the ETag of every object separately: it is slow on large flat directories.
+- A Storage Box is RAID on a single server, not replicated storage. Keep irreplaceable data somewhere else too.
 
-## Как лежат данные
+## Data layout
 
 ```
-<SFTP_ROOT>/buckets/<bucket>/...   содержимое объектов
-<SFTP_ROOT>/meta/<bucket>/...      ETag и заголовки (JSON)
-<SFTP_ROOT>/uploads/               незавершённые multipart-загрузки (удаляются через 7 дней)
-<SFTP_ROOT>/tmp/                   недописанные файлы (удаляются через сутки)
+<SFTP_ROOT>/buckets/<bucket>/...   object contents
+<SFTP_ROOT>/meta/<bucket>/...      ETag and headers (JSON)
+<SFTP_ROOT>/uploads/               unfinished multipart uploads (removed after 7 days)
+<SFTP_ROOT>/tmp/                   partially written files (removed after a day)
 ```
 
-Файлы объектов лежат как есть и читаются обычным SFTP-клиентом. К именам каталогов добавляется `~d` (ключи `a` и `a/b` должны уживаться), `~` в именах записывается как `~7E`.
+Object files are stored as they are and can be read with any SFTP client. Directory names get the suffix `~d` (the keys `a` and `a/b` must coexist), and `~` in names is written as `~7E`.
 
-## Разработка
+## Development
 
 ```sh
-scripts/cargo.sh build          # cargo в контейнере, Rust на хосте не нужен
-scripts/integration-test.sh     # все тесты против OpenSSH SFTP в контейнере
+scripts/cargo.sh build          # cargo in a container, no Rust needed on the host
+scripts/integration-test.sh     # all tests against OpenSSH SFTP in a container
 ```
 
-## Альтернатива
+To release, set the version in `Cargo.toml`, then push the tag `vX.Y.Z` with the same number.
 
-Если нужен только доступ по S3 и не нужен свой код, то же самое умеет `rclone serve s3` поверх SFTP-remote.
+## Alternative
+
+`rclone serve s3` over an SFTP remote offers similar access without a dedicated service.

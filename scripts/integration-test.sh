@@ -1,6 +1,6 @@
 #!/bin/sh
-# Все тесты против настоящего OpenSSH SFTP в контейнере.
-# С установленным cargo тесты идут на хосте, без него — тоже в контейнере.
+# All tests against a real OpenSSH SFTP server in a container.
+# With cargo installed the tests run on the host, otherwise in a container too.
 set -eu
 cd "$(dirname "$0")/.."
 name=sbs3-test-$$

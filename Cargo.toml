@@ -27,6 +27,7 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 aws-config = "1"
 aws-sdk-s3 = "1"
+sha2 = "0.10"
 
 [profile.release]
 strip = true

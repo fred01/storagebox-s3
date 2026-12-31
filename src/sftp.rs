@@ -1,7 +1,7 @@
-//! Небольшой пул SFTP-соединений с переподключением.
+//! A small pool of SFTP connections with reconnection.
 //!
-//! Hetzner разрешает не больше 10 одновременных соединений на Storage Box.
-//! Каждое соединение пула мультиплексирует любое число запросов.
+//! Hetzner allows at most 10 simultaneous connections to a Storage Box.
+//! Each pooled connection multiplexes any number of requests.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ pub struct SftpConfig {
     pub user: String,
     pub password: Option<String>,
     pub key_file: Option<PathBuf>,
-    /// Ожидаемый отпечаток ключа сервера, `SHA256:...`.
+    /// Expected fingerprint of the server host key, `SHA256:...`.
     pub host_fingerprint: String,
     pub connections: usize,
 }
@@ -38,13 +38,13 @@ impl client::Handler for Verifier {
     type Error = anyhow::Error;
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        // Сертификаты не принимаем: подпись CA и срок действия проверять нечем.
+        // Certificates are rejected: there is nothing to check the CA signature and validity with.
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            bail!("сервер предъявил сертификат вместо ключа");
+            bail!("server presented a certificate instead of a key");
         };
         let actual = key.fingerprint(HashAlg::Sha256).to_string();
         if actual != self.expected {
-            bail!("ключ сервера {actual} не совпадает с ожидаемым {}", self.expected);
+            bail!("server key {actual} does not match the expected {}", self.expected);
         }
         Ok(true)
     }
@@ -55,7 +55,7 @@ pub struct Conn {
     pub sftp: SftpSession,
 }
 
-/// Соединение и время его последней проверки.
+/// A connection and the time it was last checked.
 type Slot = Option<(Arc<Conn>, Instant)>;
 
 pub struct Pool {
@@ -80,7 +80,7 @@ impl Pool {
         if let Some((conn, checked)) = slot.as_mut()
             && !conn.ssh.is_closed()
         {
-            // SFTP-сессия может умереть и при живом SSH, поэтому изредка проверяем.
+            // The SFTP session may die while SSH is alive, so check now and then.
             if checked.elapsed() < PROBE_INTERVAL {
                 return Ok(conn.clone());
             }
@@ -89,7 +89,7 @@ impl Pool {
                 return Ok(conn.clone());
             }
         }
-        let conn = Arc::new(self.connect().await.context("не удалось подключиться по SFTP")?);
+        let conn = Arc::new(self.connect().await.context("failed to connect over SFTP")?);
         *slot = Some((conn.clone(), Instant::now()));
         Ok(conn)
     }
@@ -106,17 +106,17 @@ impl Pool {
         let mut ssh = client::connect(Arc::new(ssh_config), (c.host.as_str(), c.port), verifier).await?;
 
         let auth = if let Some(path) = &c.key_file {
-            let key = load_secret_key(path, None).with_context(|| format!("ключ {}", path.display()))?;
+            let key = load_secret_key(path, None).with_context(|| format!("key {}", path.display()))?;
             let hash = ssh.best_supported_rsa_hash().await?.flatten();
             ssh.authenticate_publickey(&c.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                 .await?
         } else if let Some(password) = &c.password {
             ssh.authenticate_password(&c.user, password).await?
         } else {
-            bail!("не задан ни ключ, ни пароль SFTP");
+            bail!("neither an SFTP key nor a password is set");
         };
         if !auth.success() {
-            bail!("SFTP-сервер отклонил аутентификацию пользователя {}", c.user);
+            bail!("SFTP server rejected authentication of user {}", c.user);
         }
 
         let channel = ssh.channel_open_session().await?;

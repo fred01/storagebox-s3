@@ -1,4 +1,4 @@
-//! Операции S3 поверх [`Store`].
+//! S3 operations on top of [`Store`].
 
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -30,7 +30,7 @@ pub struct StorageBox {
     store: Arc<Store>,
 }
 
-/// Содержимое `upload.json`.
+/// Contents of `upload.json`.
 #[derive(Serialize, Deserialize)]
 struct Upload {
     bucket: String,
@@ -45,7 +45,7 @@ struct PartMeta {
     etag: String,
 }
 
-/// Результат записи потока во временный файл.
+/// Result of writing a stream to a temporary file.
 struct Written {
     path: String,
     size: u64,
@@ -70,7 +70,7 @@ fn checksum_map(c: &s3s::dto::Checksum) -> HashMap<String, String> {
     .collect()
 }
 
-/// Включает подсчёт по имени алгоритма или заголовка.
+/// Turns on hashing by algorithm or header name.
 fn enable(hasher: &mut ChecksumHasher, name: &str) -> S3Result<()> {
     let name = name.trim().to_ascii_lowercase();
     match name.strip_prefix("x-amz-checksum-").unwrap_or(&name) {
@@ -84,7 +84,7 @@ fn enable(hasher: &mut ChecksumHasher, name: &str) -> S3Result<()> {
     Ok(())
 }
 
-/// Что клиент прислал для проверки тела запроса.
+/// What the client sent to verify the request body.
 struct Expected {
     md5: Option<String>,
     checksums: HashMap<String, String>,
@@ -106,7 +106,7 @@ impl Expected {
         if let Some(algorithm) = algorithm {
             enable(&mut hasher, algorithm.as_str())?;
         }
-        // Контрольная сумма может прийти после тела: что считать, говорит x-amz-trailer.
+        // A checksum may follow the body: x-amz-trailer says which one to compute.
         if let Some(names) = req.headers.get("x-amz-trailer").and_then(|v| v.to_str().ok()) {
             for name in names.split(',').filter(|n| n.trim().starts_with("x-amz-checksum-")) {
                 enable(&mut hasher, name)?;
@@ -135,7 +135,7 @@ impl StorageBox {
         Self { store }
     }
 
-    /// Пишет поток во временный файл и проверяет контрольные суммы.
+    /// Writes a stream to a temporary file and verifies checksums.
     async fn receive<S, E>(&self, mut body: S, mut expected: Expected) -> S3Result<Written>
     where
         S: Stream<Item = Result<Bytes, E>> + Unpin + Send,
@@ -149,7 +149,7 @@ impl StorageBox {
 
         let result: S3Result<()> = async {
             while let Some(chunk) = body.next().await {
-                // Сюда же попадают несовпадение подписи или SHA-256 тела.
+                // Signature and body SHA-256 mismatches end up here too.
                 let chunk = chunk.map_err(|e| s3_error!(BadDigest, "failed to read request body: {e}"))?;
                 md5.update(&chunk);
                 expected.hasher.update(&chunk);
@@ -195,7 +195,7 @@ impl StorageBox {
     }
 
     fn upload_dir(&self, upload_id: &str) -> S3Result<String> {
-        // Разбор UUID заодно не даёт подставить путь.
+        // Parsing the UUID also rules out path injection.
         let id = Uuid::parse_str(upload_id).map_err(|_| s3_error!(NoSuchUpload))?;
         Ok(self.store.path(&format!("uploads/{id}")))
     }
@@ -209,7 +209,7 @@ impl StorageBox {
         }
     }
 
-    /// Сохраняет принятый файл как часть загрузки и возвращает её ETag.
+    /// Stores a received file as a part of an upload and returns its ETag.
     async fn store_part(&self, dir: &str, number: i32, written: &Written) -> S3Result<String> {
         let etag = hex(&written.md5);
         let meta = PartMeta {
@@ -231,7 +231,7 @@ impl StorageBox {
         }
     }
 
-    /// Страница листинга: объекты и общие префиксы в порядке ключей.
+    /// A listing page: objects and common prefixes in key order.
     async fn list(&self, q: ListQuery<'_>) -> S3Result<Page> {
         let conn = self.store.conn().await?;
         self.store.require_bucket(&conn, q.bucket).await?;
@@ -240,7 +240,7 @@ impl StorageBox {
             return Ok(page);
         }
 
-        // Начинаем с самого глубокого каталога, который задан префиксом целиком.
+        // Start from the deepest directory that the prefix names in full.
         let start = q.prefix.rfind('/').map_or("", |i| &q.prefix[..=i]);
         let entries = self.store.entries(&conn, q.bucket, start).await?;
         let mut stack = vec![(start.to_owned(), entries.into_iter())];
@@ -256,11 +256,11 @@ impl StorageBox {
                 if !key.starts_with(q.prefix) && !q.prefix.starts_with(&key) {
                     continue;
                 }
-                // Весь каталог не дальше маркера.
+                // The whole directory is at or before the marker.
                 if q.marker >= key.as_str() && !q.marker.starts_with(&key) {
                     continue;
                 }
-                // Все ключи каталога сворачиваются в один префикс: внутрь не идём.
+                // All keys of the directory collapse into one prefix: do not descend.
                 if let Some(common) = q.common_prefix(&key) {
                     if common.as_str() > q.marker
                         && page.last_prefix() != Some(&common)
@@ -289,7 +289,7 @@ impl StorageBox {
             }
         }
 
-        // ETag есть только в метаданных, читаем их для страницы пачкой.
+        // ETags live only in metadata, read them for the page in a batch.
         let lookups: Vec<_> = page
             .objects
             .iter()
@@ -341,7 +341,7 @@ struct Page {
     objects: Vec<Listed>,
     prefixes: Vec<String>,
     truncated: bool,
-    /// Последний выданный ключ или префикс.
+    /// The last key or prefix returned.
     last: String,
 }
 
@@ -350,7 +350,7 @@ impl Page {
         self.prefixes.last()
     }
 
-    /// `false`, если страница уже полна.
+    /// `false` if the page is already full.
     fn reserve(&mut self, item: &str, max: usize) -> bool {
         if self.objects.len() + self.prefixes.len() >= max {
             self.truncated = true;
@@ -382,7 +382,7 @@ impl Page {
     }
 }
 
-/// Кодирование ключей в ответе, когда клиент просит `encoding-type=url`.
+/// Encodes keys in the response when the client asks for `encoding-type=url`.
 fn encode_name(name: String, encoding: Option<&EncodingType>) -> String {
     if encoding.is_some_and(|e| e.as_str() == EncodingType::URL) {
         urlencoding::encode(&name).replace("%2F", "/")
@@ -454,7 +454,7 @@ fn not_range() -> S3Error {
     s3_error!(InvalidRange)
 }
 
-/// Тело ответа из `length` байт файла начиная со `start`.
+/// Response body of `length` bytes of the file starting at `start`.
 async fn file_body(object: Opened, start: u64, length: u64) -> S3Result<StreamingBlob> {
     let Opened { conn, mut file, .. } = object;
     if start > 0 {
@@ -467,7 +467,7 @@ async fn file_body(object: Opened, start: u64, length: u64) -> S3Result<Streamin
     Ok(StreamingBlob::wrap(stream))
 }
 
-/// Содержимое файла части; открывается, когда до него доходит очередь.
+/// Contents of a part file; opened when its turn comes.
 fn part_stream(store: Arc<Store>, path: String) -> BoxStream<'static, S3Result<Bytes>> {
     let open = async move {
         let conn = store.conn().await?;
@@ -527,8 +527,8 @@ impl S3 for StorageBox {
         Ok(S3Response::new(GetBucketLocationOutput::default()))
     }
 
-    // Версий и тегов нет, но клиенты о них спрашивают: aws-cli читает теги
-    // перед копированием больших объектов, rclone — версионирование бакета.
+    // There are no versions or tags, but clients ask about them: aws-cli reads tags
+    // before copying large objects, rclone reads bucket versioning.
     async fn get_bucket_versioning(
         &self,
         req: S3Request<GetBucketVersioningInput>,
@@ -621,7 +621,7 @@ impl S3 for StorageBox {
                 )
             }
         };
-        // Сумма относится ко всему объекту, с Range она не совпадёт.
+        // The checksum covers the whole object and would not match a range.
         if input.checksum_mode.is_none() || content_range.is_some() {
             meta.checksums.clear();
         }
@@ -723,7 +723,7 @@ impl S3 for StorageBox {
         let body = file_body(source, 0, size).await?;
         let written = self.receive(body, Expected::none()).await?;
         if written.size != size {
-            return Err(internal("источник копирования прочитан не полностью"));
+            return Err(internal("copy source was not read in full"));
         }
         meta.etag = hex(&written.md5);
         self.store
@@ -770,7 +770,7 @@ impl S3 for StorageBox {
     async fn list_objects_v2(&self, req: S3Request<ListObjectsV2Input>) -> S3Result<S3Response<ListObjectsV2Output>> {
         let i = req.input;
         let max_keys = i.max_keys.unwrap_or(1000).clamp(0, 1000);
-        // Токен продолжения — base64 последнего выданного ключа.
+        // The continuation token is base64 of the last key returned.
         let token = match &i.continuation_token {
             None => None,
             Some(t) => Some(
@@ -908,7 +908,7 @@ impl S3 for StorageBox {
         let body = file_body(source, start, length).await?;
         let written = self.receive(body, Expected::none()).await?;
         if written.size != length {
-            return Err(internal("источник копирования прочитан не полностью"));
+            return Err(internal("copy source was not read in full"));
         }
         let etag = self.store_part(&dir, i.part_number, &written).await?;
         Ok(S3Response::new(UploadPartCopyOutput {
@@ -1047,7 +1047,7 @@ impl S3 for StorageBox {
             parts.push((number, meta));
         }
 
-        // Сумму всего объекта проверяем; составную (`...-N`) — нет: части уже проверены.
+        // A full-object checksum is verified; a composite one (`...-N`) is not: parts already were.
         let full_object = checksum_map(&s3s::dto::Checksum {
             checksum_crc32: i.checksum_crc32,
             checksum_crc32c: i.checksum_crc32c,
@@ -1079,7 +1079,7 @@ impl S3 for StorageBox {
             }
             expected.checksums = full_object;
 
-            // SFTP не умеет склеивать файлы на сервере: части гоняются через сервис.
+            // SFTP cannot concatenate files on the server: parts go through the service.
             let store = this.store.clone();
             let paths: Vec<String> = parts.iter().map(|(n, _)| format!("{dir}/{n}")).collect();
             let body = futures::stream::iter(paths)
@@ -1089,7 +1089,7 @@ impl S3 for StorageBox {
             let conn = this.store.conn().await?;
             if written.size != total {
                 let _ = this.store.remove_if_exists(&conn, &written.path).await;
-                return Err(internal("части прочитаны не полностью"));
+                return Err(internal("parts were not read in full"));
             }
 
             let meta = Meta {
@@ -1102,7 +1102,7 @@ impl S3 for StorageBox {
                 .commit(&written.path, &bucket, &key, &meta, condition)
                 .await?;
             if let Err(error) = this.store.remove_tree(&conn, dir).await {
-                tracing::warn!(%error, "объект собран, но части не удалены");
+                tracing::warn!(%error, "object assembled, but parts were not removed");
             }
             Ok(CompleteMultipartUploadOutput {
                 bucket: Some(bucket),
@@ -1112,8 +1112,8 @@ impl S3 for StorageBox {
             })
         };
 
-        // Сборка большого объекта долгая: s3s отвечает сразу и держит
-        // соединение живым, пока она идёт.
+        // Assembling a large object takes long: s3s responds at once and keeps
+        // the connection alive meanwhile.
         Ok(S3Response::new(CompleteMultipartUploadOutput {
             future: Some(Box::pin(assemble)),
             ..Default::default()
