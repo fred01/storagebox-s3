@@ -41,7 +41,7 @@ sudo install -m 755 storagebox-s3-aarch64-unknown-linux-musl /usr/local/bin/stor
 sudo install -d -m 700 /etc/storagebox-s3
 openssl rand -hex 24 | sudo tee /etc/storagebox-s3/s3_secret_key >/dev/null
 sudo install -m 600 sftp_key /etc/storagebox-s3/sftp_key   # without a passphrase
-sudo chmod 600 /etc/storagebox-s3/*
+sudo chmod 600 /etc/storagebox-s3/s3_secret_key /etc/storagebox-s3/sftp_key
 sudo cp contrib/storagebox-s3.service /etc/systemd/system/   # and fill in your SFTP_*
 sudo systemctl daemon-reload && sudo systemctl enable --now storagebox-s3
 ```
